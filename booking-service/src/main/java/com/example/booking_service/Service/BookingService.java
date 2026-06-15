@@ -8,6 +8,7 @@ import com.example.booking_service.Entity.*;
 import com.example.booking_service.Exception.SeatLockedException;
 import com.example.booking_service.Exception.TicketAlreadyBookedException;
 import com.example.booking_service.Exception.TicketNotFoundException;
+import com.example.booking_service.Repository.BookingRepository;
 import com.example.booking_service.Repository.ReservationRepository;
 import com.example.booking_service.Repository.TicketRepository;
 import com.razorpay.PaymentLink;
@@ -43,6 +44,9 @@ public class BookingService {
 
     @Autowired
     ReservationRepository reservationRepository;
+
+    @Autowired
+    BookingRepository bookingRepository;
 
     @Value("${razorpay.api.key}")
     private String razorpayApiKey;
@@ -82,12 +86,14 @@ public class BookingService {
     @Transactional(propagation = Propagation.REQUIRED)
     public ReservationResponseDTO reserveTickets(ReservationRequestBody reservationRequestBody) {
         log.info("inside booking service");
+        List<String> lockedSeats = new ArrayList<>();
+        String eventId = reservationRequestBody.getEventId();
         try{
             log.info("acquiring lock for seats");
             List<String> seats = reservationRequestBody.getSeatId();
-            String eventId = reservationRequestBody.getEventId();
             for(String seatId: seats){
                 redisDistributedLock.lock(eventId,seatId);
+                lockedSeats.add(seatId);
             }
             log.info("locking complete");
             log.info("Fetch tickets for each seat");
@@ -118,7 +124,11 @@ public class BookingService {
             return new ReservationResponseDTO(reservation.getId(), reservation.getStatus().name(), null, "Reservation created", checkoutUrl);
 
         }catch (SeatLockedException | TicketNotFoundException | TicketAlreadyBookedException | RazorpayException e){
+            releaseLocks(eventId, lockedSeats);
             return new ReservationResponseDTO(null, null, e.getClass().getSimpleName(), e.getMessage(),"");
+        }catch (RuntimeException e){
+            releaseLocks(eventId, lockedSeats);
+            throw e;
         }
     }
 
@@ -144,9 +154,17 @@ public class BookingService {
         paymentLinkRequest.put("notes", notes);
 
         PaymentLink paymentLink = razorpayClient.paymentLink.create(paymentLinkRequest);
-        reservation.setRazorPaySessionId(String.valueOf(paymentLink.get("id")));
+        Object paymentLinkId = paymentLink.get("id");
+        Object checkoutUrl = paymentLink.get("short_url");
+        reservation.setRazorPaySessionId(String.valueOf(paymentLinkId));
         reservationRepository.save(reservation);
-        return String.valueOf(paymentLink.get("short_url"));
+        return String.valueOf(checkoutUrl);
+    }
+
+    private void releaseLocks(String eventId, List<String> seatIds) {
+        for (String seatId : seatIds) {
+            redisDistributedLock.release(eventId, seatId);
+        }
     }
 
     private TicketResponseDTO buildTicketResponse(Ticket ticket) {
@@ -178,9 +196,6 @@ public class BookingService {
 
         if ("payment_link.paid".equals(event) || "payment.captured".equals(event)) {
             reservation.setStatus(ReservationStatus.COMPLETED);
-            Booking booking = new Booking();
-            booking.setEventId(reservation.getEventId());
-            booking.setUserId(reservation.getUserId());
             List<Ticket> tickets = ticketRepository.findByReservationId(reservation.getId());
             long amountInPaise = tickets.stream()
                     .map(Ticket::getPrice)
@@ -188,12 +203,18 @@ public class BookingService {
                     .multiply(BigDecimal.valueOf(100))
                     .setScale(0, RoundingMode.HALF_UP)
                     .longValueExact();
-            booking.setTotalAmount(BigDecimal.valueOf(amountInPaise));
+            Booking booking = bookingRepository.findByReservationId(reservation.getId())
+                    .orElseGet(Booking::new);
+            booking.setEventId(reservation.getEventId());
+            booking.setUserId(reservation.getUserId());
+            booking.setTotalAmount(BigDecimal.valueOf(amountInPaise).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP));
             booking.setConfirmedAt(LocalDateTime.now());
             booking.setReservationId(reservation.getId());
+            bookingRepository.save(booking);
 
             for(Ticket ticket: tickets){
                 ticket.setStatus(TicketStatus.BOOKED);
+                redisDistributedLock.release(ticket.getEventId(), ticket.getSeatId());
             }
             ticketRepository.saveAll(tickets);
 
