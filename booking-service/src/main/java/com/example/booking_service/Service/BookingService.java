@@ -1,0 +1,242 @@
+package com.example.booking_service.Service;
+
+import com.example.booking_service.DTO.ReservationRequestBody;
+import com.example.booking_service.DTO.ReservationResponseDTO;
+import com.example.booking_service.Entity.*;
+import com.example.booking_service.Exception.SeatLockedException;
+import com.example.booking_service.Exception.TicketAlreadyBookedException;
+import com.example.booking_service.Exception.TicketNotFoundException;
+import com.example.booking_service.Repository.ReservationRepository;
+import com.example.booking_service.Repository.TicketRepository;
+import com.razorpay.PaymentLink;
+import com.razorpay.RazorpayClient;
+import com.razorpay.RazorpayException;
+import com.razorpay.Utils;
+import org.json.JSONObject;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+
+import static java.time.temporal.ChronoUnit.MINUTES;
+
+@Service
+public class BookingService {
+    @Autowired
+    RedisDistributedLock redisDistributedLock;
+
+    @Autowired
+    TicketRepository ticketRepository;
+
+    @Autowired
+    ReservationRepository reservationRepository;
+
+    @Value("${razorpay.api.key}")
+    private String razorpayApiKey;
+
+    @Value("${razorpay.api.secret}")
+    private String razorpayApiSecret;
+
+    @Value("${razorpay.webhook.secret:}")
+    private String razorpayWebhookSecret;
+
+    private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public ReservationResponseDTO reserveTickets(ReservationRequestBody reservationRequestBody) {
+        log.info("inside booking service");
+        try{
+            log.info("acquiring lock for seats");
+            List<String> seats = reservationRequestBody.getSeatId();
+            String eventId = reservationRequestBody.getEventId();
+            for(String seatId: seats){
+                redisDistributedLock.lock(eventId,seatId);
+            }
+            log.info("locking complete");
+            log.info("Fetch tickets for each seat");
+            List<Ticket>tickets = new ArrayList<>();
+            for (String seatId: seats){
+                Ticket ticket = ticketRepository.findBySeatId(seatId);
+                if(ticket!= null){
+                    tickets.add(ticket);
+                }else{
+                    log.error("ticket not found for given seat");
+                    throw new TicketNotFoundException("Ticket Not Found For Seat: "+seatId);
+                }
+
+
+            }
+            log.info("update the ticket state to reserved");
+            for(Ticket ticket: tickets){
+                if(ticket.getStatus()!= TicketStatus.AVAILABLE){
+                    log.error("Ticket is already booked");
+                    throw  new TicketAlreadyBookedException("Ticket Already Booked for the Seat:"+ticket.getSeatId());
+                }
+                log.info("Update the ticket status to RESEVED");
+                ticket.setStatus(TicketStatus.RESERVED);
+                ticket.setUserId(reservationRequestBody.getUserId());
+            }
+            Reservation reservation = createReservation(tickets,eventId, reservationRequestBody.getUserId());
+            String checkoutUrl = createRazorpayCheckoutUrl(reservation, tickets);
+            return new ReservationResponseDTO(reservation.getId(), reservation.getStatus().name(), null, "Reservation created", checkoutUrl);
+
+        }catch (SeatLockedException | TicketNotFoundException | TicketAlreadyBookedException | RazorpayException e){
+            return new ReservationResponseDTO(null, null, e.getClass().getSimpleName(), e.getMessage(),"");
+        }
+    }
+
+    private String createRazorpayCheckoutUrl(Reservation reservation, List<Ticket> tickets) throws RazorpayException {
+        RazorpayClient razorpayClient = new RazorpayClient(razorpayApiKey, razorpayApiSecret);
+        long amountInPaise = tickets.stream()
+                .map(Ticket::getPrice)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .multiply(BigDecimal.valueOf(100))
+                .setScale(0, RoundingMode.HALF_UP)
+                .longValueExact();
+
+        JSONObject paymentLinkRequest = new JSONObject();
+        paymentLinkRequest.put("amount", amountInPaise);
+        paymentLinkRequest.put("currency", "INR");
+        paymentLinkRequest.put("description", "Ticket reservation " + reservation.getId());
+        paymentLinkRequest.put("reference_id", reservation.getId());
+
+        JSONObject notes = new JSONObject();
+        notes.put("reservation_id", reservation.getId());
+        notes.put("event_id", reservation.getEventId());
+        notes.put("user_id", reservation.getUserId());
+        paymentLinkRequest.put("notes", notes);
+
+        PaymentLink paymentLink = razorpayClient.paymentLink.create(paymentLinkRequest);
+        reservation.setRazorPaySessionId(String.valueOf(paymentLink.get("id")));
+        reservationRepository.save(reservation);
+        return String.valueOf(paymentLink.get("short_url"));
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public void handleRazorpayWebhook(String payload, String signature) throws RazorpayException {
+        if (razorpayWebhookSecret == null || razorpayWebhookSecret.isBlank()) {
+            throw new IllegalArgumentException("Razorpay webhook secret is not configured");
+        }
+        if (!Utils.verifyWebhookSignature(payload, signature, razorpayWebhookSecret)) {
+            throw new IllegalArgumentException("Invalid Razorpay webhook signature");
+        }
+
+        JSONObject webhookPayload = new JSONObject(payload);
+        String event = webhookPayload.optString("event");
+        Reservation reservation = findReservationForWebhook(webhookPayload);
+        if (reservation == null) {
+            log.warn("No reservation found for Razorpay webhook event: {}", event);
+            return;
+        }
+
+        if ("payment_link.paid".equals(event) || "payment.captured".equals(event)) {
+            reservation.setStatus(ReservationStatus.COMPLETED);
+            Booking booking = new Booking();
+            booking.setEventId(reservation.getEventId());
+            booking.setUserId(reservation.getUserId());
+            List<Ticket> tickets = ticketRepository.findByReservationId(reservation.getId());
+            long amountInPaise = tickets.stream()
+                    .map(Ticket::getPrice)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .multiply(BigDecimal.valueOf(100))
+                    .setScale(0, RoundingMode.HALF_UP)
+                    .longValueExact();
+            booking.setTotalAmount(BigDecimal.valueOf(amountInPaise));
+            booking.setConfirmedAt(LocalDateTime.now());
+            booking.setReservationId(reservation.getId());
+
+            for(Ticket ticket: tickets){
+                ticket.setStatus(TicketStatus.BOOKED);
+            }
+            ticketRepository.saveAll(tickets);
+
+            reservationRepository.save(reservation);
+            log.info("Marked reservation {} as completed from Razorpay event {}", reservation.getId(), event);
+            return;
+        }
+
+        if ("payment_link.cancelled".equals(event)
+                || "payment_link.expired".equals(event)
+                || "payment.failed".equals(event)) {
+            reservation.setStatus(ReservationStatus.EXPIRED);
+            List<Ticket> tickets = ticketRepository.findByReservationId(reservation.getId());
+            for(Ticket ticket: tickets){
+                ticket.setStatus(TicketStatus.AVAILABLE);
+                redisDistributedLock.release(ticket.getEventId(), ticket.getSeatId());
+            }
+            ticketRepository.saveAll(tickets);
+            reservationRepository.save(reservation);
+            log.info("Marked reservation {} as expired from Razorpay event {}", reservation.getId(), event);
+        }
+    }
+
+    private Reservation findReservationForWebhook(JSONObject webhookPayload) {
+        JSONObject payload = webhookPayload.optJSONObject("payload");
+        if (payload == null) {
+            return null;
+        }
+
+        JSONObject paymentLink = payload.optJSONObject("payment_link");
+        if (paymentLink != null) {
+            JSONObject entity = paymentLink.optJSONObject("entity");
+            if (entity != null) {
+                String paymentLinkId = entity.optString("id", null);
+                if (paymentLinkId != null) {
+                    Reservation reservation = reservationRepository.findByRazorPaySessionId(paymentLinkId).orElse(null);
+                    if (reservation != null) {
+                        return reservation;
+                    }
+                }
+
+                String referenceId = entity.optString("reference_id", null);
+                if (referenceId != null) {
+                    return reservationRepository.findById(referenceId).orElse(null);
+                }
+            }
+        }
+
+        JSONObject payment = payload.optJSONObject("payment");
+        if (payment != null) {
+            JSONObject entity = payment.optJSONObject("entity");
+            if (entity != null) {
+                JSONObject notes = entity.optJSONObject("notes");
+                if (notes != null) {
+                    String reservationId = notes.optString("reservation_id", null);
+                    if (reservationId != null) {
+                        return reservationRepository.findById(reservationId).orElse(null);
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    private Reservation createReservation(List<Ticket> tickets, String eventId, String userId) {
+        Reservation reservation = new Reservation();
+        reservation.setStatus(ReservationStatus.ACTIVE);
+        reservation.setExpiresAt(Instant.now().plus(10, MINUTES));
+        reservation.setEventId(eventId);
+        reservation.setUserId(userId);
+        Reservation reservationRecord = reservationRepository.save(reservation);
+
+        log.info("Update Reservation id in tickets");
+        for(Ticket ticket: tickets){
+            ticket.setReservationId(reservationRecord.getId());
+            ticketRepository.save(ticket);
+        }
+        return reservationRecord;
+    }
+}
