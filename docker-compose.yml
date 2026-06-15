@@ -1,20 +1,13 @@
-version: "3.9"
-
-# ─── Shared network — all services talk to each other by container name ────────
 networks:
   ticketmaster-net:
     driver: bridge
 
-# ─── Named volumes — data persists across container restarts ──────────────────
 volumes:
   postgres_data:
   redis_data:
   elasticsearch_data:
 
-# ==============================================================================
 services:
-
-  # ─── PostgreSQL ─────────────────────────────────────────────────────────────
   postgres:
     image: postgres:16-alpine
     container_name: tm-postgres
@@ -22,7 +15,7 @@ services:
     environment:
       POSTGRES_USER: ticketmaster
       POSTGRES_PASSWORD: secret
-      POSTGRES_DB: ticketmaster   # default db; others created via init.sql
+      POSTGRES_DB: ticketmaster
     ports:
       - "5432:5432"
     volumes:
@@ -31,12 +24,11 @@ services:
     networks:
       - ticketmaster-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ticketmaster"]
+      test: ["CMD-SHELL", "pg_isready -U ticketmaster -d ticketmaster"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # ─── Redis ──────────────────────────────────────────────────────────────────
   redis:
     image: redis:7-alpine
     container_name: tm-redis
@@ -54,15 +46,14 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─── Elasticsearch ──────────────────────────────────────────────────────────
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
     container_name: tm-elasticsearch
     restart: unless-stopped
     environment:
-      - discovery.type=single-node           # single-node for local dev
-      - xpack.security.enabled=false         # no auth needed locally
-      - ES_JAVA_OPTS=-Xms512m -Xmx512m      # keep memory footprint small
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
     ports:
       - "9200:9200"
     volumes:
@@ -75,7 +66,6 @@ services:
       timeout: 10s
       retries: 10
 
-  # ─── pgAdmin (DB UI) ────────────────────────────────────────────────────────
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: tm-pgadmin
@@ -91,25 +81,21 @@ services:
     networks:
       - ticketmaster-net
 
-  # ─── Event Service (Spring Boot) ────────────────────────────────────────────
   event-service:
     build:
-      context: ./eventservice
+      context: ./event-service
       dockerfile: Dockerfile
     container_name: tm-event-service
     restart: unless-stopped
     environment:
-      # DataSource — points to the postgres container by name
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/ticketmaster
       SPRING_DATASOURCE_USERNAME: ticketmaster
       SPRING_DATASOURCE_PASSWORD: secret
       SPRING_JPA_HIBERNATE_DDL_AUTO: update
-      # Redis
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
-      # Elasticsearch
       SPRING_ELASTICSEARCH_URIS: http://elasticsearch:9200
-      # Profile
+      SERVICES_BOOKING_SERVICE_URL: http://booking-service:8082
       SPRING_PROFILES_ACTIVE: dev
       SERVER_PORT: 8081
     ports:
@@ -124,10 +110,9 @@ services:
     networks:
       - ticketmaster-net
 
-  # ─── Booking Service (Spring Boot) ──────────────────────────────────────────
   booking-service:
     build:
-      context: ./bookingservice
+      context: ./booking-service
       dockerfile: Dockerfile
     container_name: tm-booking-service
     restart: unless-stopped
@@ -136,12 +121,11 @@ services:
       SPRING_DATASOURCE_USERNAME: ticketmaster
       SPRING_DATASOURCE_PASSWORD: secret
       SPRING_JPA_HIBERNATE_DDL_AUTO: update
-      # Redis
       SPRING_DATA_REDIS_HOST: redis
       SPRING_DATA_REDIS_PORT: 6379
-      # Inter-service: call event-service by container name
-      SERVICES_EVENT_SERVICE_URL: http://event-service:8081
-      # Profile
+      RAZORPAY_API_KEY: ${RAZORPAY_API_KEY:-rzp_test_T1xdJhr2IhbS6x}
+      RAZORPAY_API_SECRET: ${RAZORPAY_API_SECRET:-KXHnCYCRwcG4mNhyrzvYX17Z}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-mywebhooksecret}
       SPRING_PROFILES_ACTIVE: dev
       SERVER_PORT: 8082
     ports:
@@ -151,12 +135,35 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - ticketmaster-net
+
+  seed-data:
+    image: postgres:16-alpine
+    container_name: tm-seed-data
+    restart: "no"
+    environment:
+      PGPASSWORD: secret
+    volumes:
+      - ./docker/seed-events.sql:/seed-events.sql:ro
+    command:
+      - /bin/sh
+      - -c
+      - |
+        until psql -h postgres -U ticketmaster -d ticketmaster -c "select 1 from users limit 1" >/dev/null 2>&1 \
+          && psql -h postgres -U ticketmaster -d ticketmaster -c "select 1 from tickets limit 1" >/dev/null 2>&1; do
+          echo "Waiting for application tables..."
+          sleep 3
+        done
+        psql -h postgres -U ticketmaster -d ticketmaster -f /seed-events.sql
+    depends_on:
       event-service:
+        condition: service_started
+      booking-service:
         condition: service_started
     networks:
       - ticketmaster-net
 
-  # ─── Frontend (Next.js) ─────────────────────────────────────────────────────
   frontend:
     build:
       context: ./ticketmaster-fe
@@ -164,10 +171,7 @@ services:
     container_name: tm-frontend
     restart: unless-stopped
     environment:
-      # Next.js public env vars — available in the browser
-      NEXT_PUBLIC_EVENT_SERVICE_URL: http://localhost:8081
-      NEXT_PUBLIC_BOOKING_SERVICE_URL: http://localhost:8082
-      # Server-side (container-to-container)
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
       EVENT_SERVICE_INTERNAL_URL: http://event-service:8081
       BOOKING_SERVICE_INTERNAL_URL: http://booking-service:8082
     ports:

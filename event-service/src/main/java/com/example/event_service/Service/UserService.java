@@ -1,6 +1,7 @@
 package com.example.event_service.Service;
 
 import com.example.event_service.DTO.CreateUserRequestDTO;
+import com.example.event_service.DTO.LoginRequestDTO;
 import com.example.event_service.DTO.UserResponseDTO;
 import com.example.event_service.Entity.User;
 import com.example.event_service.Repository.UserRepository;
@@ -24,9 +25,21 @@ public class UserService {
         user.setFullName(createUserRequest.getFullName());
         user.setEmail(createUserRequest.getEmail());
         user.setPhoneNumber(createUserRequest.getPhoneNumber());
+        user.setPassword(createUserRequest.getPassword());
         user.setRole(createUserRequest.getRole());
 
         return buildUserResponse(userRepository.save(user));
+    }
+
+    public UserResponseDTO signIn(LoginRequestDTO loginRequest) {
+        User user = userRepository.findByEmail(loginRequest.getEmail())
+                .orElseThrow(() -> new IllegalArgumentException("Invalid email or password"));
+
+        if (!user.getPassword().equals(loginRequest.getPassword())) {
+            throw new IllegalArgumentException("Invalid email or password");
+        }
+
+        return buildUserResponse(user);
     }
 
     public UserResponseDTO getUser(String userId) {

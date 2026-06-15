@@ -1,0 +1,38 @@
+type Query {
+  getEvent(eventId: ID!): Event
+  allEvents: [Event!]!
+  viewMyEvents(organiserId: ID!): [Event!]!
+}
+
+type Event {
+  id: ID!
+  venue: Venue
+  performer: Performer
+  organizer: User
+  eventName: String
+  eventDescription: String
+  startDate: String
+  endDate: String
+}
+
+type Venue {
+  id: ID!
+  name: String
+  address: String
+  seatMapJson: String
+}
+
+type Performer {
+  id: ID!
+  name: String
+  description: String
+  imageUrl: String
+}
+
+type User {
+  id: ID!
+  fullName: String
+  email: String
+  phoneNumber: String
+  role: String
+}

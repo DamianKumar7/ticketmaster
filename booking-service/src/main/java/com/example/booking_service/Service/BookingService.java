@@ -2,6 +2,8 @@ package com.example.booking_service.Service;
 
 import com.example.booking_service.DTO.ReservationRequestBody;
 import com.example.booking_service.DTO.ReservationResponseDTO;
+import com.example.booking_service.DTO.CreateTicketsRequestDTO;
+import com.example.booking_service.DTO.TicketResponseDTO;
 import com.example.booking_service.Entity.*;
 import com.example.booking_service.Exception.SeatLockedException;
 import com.example.booking_service.Exception.TicketAlreadyBookedException;
@@ -52,6 +54,30 @@ public class BookingService {
     private String razorpayWebhookSecret;
 
     private static final Logger log = LoggerFactory.getLogger(BookingService.class);
+
+    @Transactional(propagation = Propagation.REQUIRED)
+    public List<TicketResponseDTO> createTickets(CreateTicketsRequestDTO request) {
+        List<Ticket> tickets = request.getSeatIds().stream()
+                .map(seatId -> {
+                    Ticket ticket = new Ticket();
+                    ticket.setEventId(request.getEventId());
+                    ticket.setSeatId(seatId);
+                    ticket.setPrice(request.getPrice());
+                    ticket.setStatus(TicketStatus.AVAILABLE);
+                    return ticket;
+                })
+                .toList();
+
+        return ticketRepository.saveAll(tickets).stream()
+                .map(this::buildTicketResponse)
+                .toList();
+    }
+
+    public List<TicketResponseDTO> getTicketsForEvent(String eventId) {
+        return ticketRepository.findByEventId(eventId).stream()
+                .map(this::buildTicketResponse)
+                .toList();
+    }
 
     @Transactional(propagation = Propagation.REQUIRED)
     public ReservationResponseDTO reserveTickets(ReservationRequestBody reservationRequestBody) {
@@ -121,6 +147,16 @@ public class BookingService {
         reservation.setRazorPaySessionId(String.valueOf(paymentLink.get("id")));
         reservationRepository.save(reservation);
         return String.valueOf(paymentLink.get("short_url"));
+    }
+
+    private TicketResponseDTO buildTicketResponse(Ticket ticket) {
+        return new TicketResponseDTO(
+                ticket.getId(),
+                ticket.getEventId(),
+                ticket.getSeatId(),
+                ticket.getPrice(),
+                ticket.getStatus()
+        );
     }
 
     @Transactional(propagation = Propagation.REQUIRED)

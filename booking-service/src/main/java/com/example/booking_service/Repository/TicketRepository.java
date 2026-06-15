@@ -9,4 +9,6 @@ public interface TicketRepository extends JpaRepository<Ticket,String> {
     Ticket findBySeatId(String seatId);
 
     List<Ticket> findByReservationId(String id);
+
+    List<Ticket> findByEventId(String eventId);
 }

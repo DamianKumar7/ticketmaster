@@ -5,7 +5,9 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
 
 @Getter
 @Setter
@@ -19,4 +21,8 @@ public class CreateEventRequestDTO {
     private String eventDescription;
     private LocalDateTime startDate;
     private LocalDateTime endDate;
+    private String venueName;
+    private String venueAddress;
+    private List<SeatSectionRequestDTO> seatSections;
+    private BigDecimal ticketPrice;
 }

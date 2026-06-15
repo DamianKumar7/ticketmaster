@@ -1,9 +1,7 @@
--- ─── Ticketmaster Local Dev DB Init ──────────────────────────────────────────
--- Runs once on first container start (only if the data volume is empty)
+-- Ticketmaster local dev database bootstrap.
+-- Data seeding runs later from docker/seed-events.sql after Hibernate creates tables.
 
--- Create dedicated databases per service (each service owns its own DB)
-CREATE DATABASE ticketmaster;
+SELECT 'CREATE DATABASE ticketmaster'
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'ticketmaster')\gexec
 
--- Grant the shared dev user access to both
-GRANT ALL PRIVILEGES ON DATABASE ticketmaster_events TO ticketmaster;
-GRANT ALL PRIVILEGES ON DATABASE ticketmaster_bookings TO ticketmaster;
+GRANT ALL PRIVILEGES ON DATABASE ticketmaster TO ticketmaster;

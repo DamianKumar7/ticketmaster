@@ -1,6 +1,7 @@
 package com.example.event_service.Controller;
 
 import com.example.event_service.DTO.CreateUserRequestDTO;
+import com.example.event_service.DTO.LoginRequestDTO;
 import com.example.event_service.DTO.UserResponseDTO;
 import com.example.event_service.Service.UserService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,6 +19,11 @@ public class UserRestController {
     @PostMapping("/create")
     public UserResponseDTO createUser(@RequestBody CreateUserRequestDTO createUserRequest) {
         return userService.createUser(createUserRequest);
+    }
+
+    @PostMapping("/signin")
+    public UserResponseDTO signIn(@RequestBody LoginRequestDTO loginRequest) {
+        return userService.signIn(loginRequest);
     }
 
     @GetMapping("/{userId}")
